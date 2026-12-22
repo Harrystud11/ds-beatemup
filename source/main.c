@@ -1462,7 +1462,7 @@ static void render_title(u16 *fb)
 	/* fighters: hero vs a grunt and Baron Vex */
 	gfx_ellipse(fb, 48, 158, 26, 6, RGB(16, 10, 34));
 	gfx_ellipse(fb, 128, 160, 26, 6, RGB(16, 10, 34));
-	gfx_ellipse(fb, 208, 158, 26, 6, RGB(16, 10, 40));
+	gfx_ellipse(fb, 208, 158, 26, 6, RGB(16, 10, 34));
 	{
 		int bob = ((frameCount / 14) & 1);
 		gfx_sprite_scaled(fb, 16, 96 + bob, &spr_hero_idle, pal_hero, 0, 2, 0);
@@ -1736,4 +1736,3 @@ int main(void)
 	}
 	return 0;
 }
-
