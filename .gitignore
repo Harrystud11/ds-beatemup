@@ -3,3 +3,7 @@ build/
 *.elf
 *.map
 *.dsi
+# generated at build time
+source/sfx_data.c
+source/music_data.c
+source/music.h

@@ -5,8 +5,8 @@ A small original 2D side-scrolling beat-'em-up for the Nintendo DS, written in C
 a title screen, a win screen and a lose screen. Built to run on real hardware (DS / DS Lite with
 an R4 flash card) and in melonDS or DeSmuME.
 
-No Marvel characters, names or assets are used. All characters, sprites, fonts and sound effects
-are original and made in code.
+No Marvel characters, names or assets are used. All characters, sprites, fonts, sound effects
+and music are original and made in code.
 
 ## Download the ROM
 
@@ -55,6 +55,21 @@ has taken over Neon Alley. Fight through five waves of **Rust Rats** and **Slugg
 - Run out of health and you get the KNOCKED OUT screen: press A to try again or START for the
   title screen.
 
+## Music and sound
+
+The game has an original 80s arcade soundtrack: chiptune square, triangle and noise channels
+with echo, a gated snare and a driving bass line. It was written from scratch for this game.
+
+- **Title theme** (100 BPM): slow synth theme on the title screen.
+- **Stage theme** (150 BPM): driving fight music during the waves. It starts again when you
+  press A to retry or start a new game.
+- **Boss theme** (168 BPM): faster, heavier music when Baron Vex walks in.
+- Short jingles for wave clear, boss entrance, win and lose.
+
+The music plays on its own sound channel, so the sound effects never stop it. On the pause
+screen (START) the music goes quiet and picks up where it left off when you resume. The win
+and lose screens play their jingle, then stay silent until the next game.
+
 ## Build from source
 
 You need devkitARM with devkitPro (libnds). With devkitPro installed:
@@ -63,8 +78,10 @@ You need devkitARM with devkitPro (libnds). With devkitPro installed:
 make
 ```
 
-This produces `beatemup.nds`. The build regenerates `source/sfx_data.c` from `tools/gen_sfx.py`
-with `python3` if that file is missing (it is not stored in the repository because it is large).
+This produces `beatemup.nds`. The build regenerates `source/sfx_data.c` and
+`source/music_data.c` (with their headers) from `tools/gen_sfx.py` and `tools/gen_music.py`
+with `python3` if those files are missing. They are not stored in the repository because they
+are large (the music alone is about 620 KB of PCM data).
 The GitHub Actions workflow in `.github/workflows/build.yml` does the same build in the
 `devkitpro/devkitarm` container, uploads `beatemup.nds` as an artifact and attaches it to the
 latest release on every push to `main`.
@@ -75,9 +92,12 @@ Source layout:
 - `source/gfx.c`, `source/font.c` - software drawing primitives and the 5x7 pixel font
 - `source/sprites.c`, `source/sprites_enemies.c` - pixel-art sprites (32x32 ASCII art + palettes)
 - `source/sfx_data.c` - 8-bit PCM sound effects (generated at build time)
+- `source/music_data.c` - 80s arcade music loops: title, stage and boss (generated at build time)
 - `tools/gen_sfx.py` - generates the sound effect data (`source/sfx_data.c` and `source/sfx.h`)
+- `tools/gen_music.py` - composes and generates the music loops (`source/music_data.c` and
+  `source/music.h`) from oscillators and note lists
 
 ## Credits
 
-Original homebrew, made with libnds and devkitARM. Characters, art, text and sound: original
-work for this project.
+Original homebrew, made with libnds and devkitARM. Characters, art, text, sound effects and
+music: original work for this project.

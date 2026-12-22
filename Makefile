@@ -30,9 +30,11 @@ export VPATH     := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir))
 export DEPSDIR   := $(CURDIR)/$(BUILD)
 
 CFILES   := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
-# sfx_data.c is generated at build time; list it explicitly when it does not exist yet.
-SFX_OBJ  := $(if $(wildcard $(CURDIR)/source/sfx_data.c),,sfx_data.o)
-export OFILES := $(CFILES:.c=.o) $(SFX_OBJ)
+# sfx_data.c and music_data.c are generated at build time; list an object explicitly
+# when its source file does not exist yet.
+GEN_OBJ  := $(if $(wildcard $(CURDIR)/source/music_data.c),,music_data.o) \
+            $(if $(wildcard $(CURDIR)/source/sfx_data.c),,sfx_data.o)
+export OFILES := $(CFILES:.c=.o) $(GEN_OBJ)
 export LD     := $(CC)
 export INCLUDE := $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
                   $(foreach dir,$(LIBDIRS),-I$(dir)/include) \
@@ -41,14 +43,18 @@ export LIBPATHS := $(foreach dir,$(LIBDIRS),-L$(dir)/lib)
 
 .PHONY: $(BUILD) clean
 
-$(BUILD): source/sfx_data.c
+$(BUILD): source/sfx_data.c source/music_data.c
 	@[ -d $@ ] || mkdir -p $@
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
-# Sound effects are generated from tools/gen_sfx.py (needs python3).
+# Sound effects and music are generated from tools/*.py (needs python3).
 source/sfx_data.c: tools/gen_sfx.py
 	@echo generating sound effects ...
 	@python3 tools/gen_sfx.py
+
+source/music_data.c: tools/gen_music.py
+	@echo generating music ...
+	@python3 tools/gen_music.py
 
 clean:
 	@echo clean ...
