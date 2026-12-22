@@ -1,1 +1,54 @@
-PLACEHOLDER
+# Builds beatemup.nds and updates the v1.0 release asset on every push to main.
+name: Build beatemup.nds
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkitarm:latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure python3
+        run: command -v python3 || (apt-get update && apt-get install -y python3)
+
+      - name: Build ROM
+        run: make
+
+      - name: Show ROM info
+        run: ls -l beatemup.nds && (ndstool -i beatemup.nds || true)
+
+      - name: Upload ROM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: beatemup-nds
+          path: beatemup.nds
+
+      - name: Attach ROM to release
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0
+          name: NEON ALLEY RUMBLE v1.0
+          body: |
+            NEON ALLEY RUMBLE - an original 2D side-scrolling beat-'em-up for Nintendo DS.
+
+            **Download:** `beatemup.nds` (below)
+
+            **Put it on your DS Lite:** copy `beatemup.nds` to the root of your R4 microSD card (or any games folder such as `/games/`), put the card in the R4, start the DS and press A on `beatemup.nds` in the R4 menu.
+
+            **Controls:** D-pad move, A attack (tap 3 times for a kick), B jump (A in the air = jump kick), R special when the cyan meter is full, START pause. The touch screen shows status and has on-screen buttons.
+
+            **Stage:** Neon Alley. Five waves of Rust Rats and Sluggers, then the boss Baron Vex.
+          files: beatemup.nds
