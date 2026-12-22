@@ -1,0 +1,767 @@
+/* ============================================================================
+ *  NEON ALLEY RUMBLE  -  a small side-scrolling beat-'em-up for Nintendo DS
+ *  Original story, characters and art. Written in C with libnds.
+ *
+ *  Screen 1 (top):    256x192 16-bit bitmap game view, drawn in software.
+ *  Screen 2 (bottom): 256x192 16-bit bitmap HUD with touch buttons.
+ *  Both buffers live in main RAM and are copied to VRAM during VBlank.
+ * ========================================================================== */
+#include <nds.h>
+#include <nds/arm9/cache.h>
+#include <nds/touch.h>
+#include <nds/arm9/sound.h>
+#include <stdlib.h>
+#include "gfx.h"
+#include "sprites.h"
+#include "sfx.h"
+#include "music.h"
+
+#define FB_BYTES (SCREEN_W * SCREEN_H * 2)
+
+/* ------------------------------------------------------------ constants --- */
+#define FP        16          /* fixed point: 16 sub-pixels per pixel */
+#define STAGE_W   1600        /* stage length in pixels */
+#define CAM_MAX   (STAGE_W - SCREEN_W)
+#define FLOOR_Y   148         /* feet y on screen at depth 0 */
+#define Z_MAX     36          /* depth range in pixels (feet y 148..184) */
+#define MAX_ENT   10          /* player + up to 8 enemies + spare */
+#define WAVE_COUNT 5
+#define HERO_MAX_HP 100
+
+enum { K_HERO = 0, K_GRUNT, K_BRUISER, K_BOSS };
+enum { ST_IDLE = 0, ST_WALK, ST_ATTACK, ST_JUMP, ST_HURT, ST_DOWN, ST_SPECIAL };
+enum { GS_TITLE = 0, GS_PLAY, GS_PAUSE, GS_WIN, GS_LOSE };
+enum { WS_WALK = 0, WS_FIGHT };
+
+/* ---------------------------------------------------------------- types --- */
+typedef struct {
+	int active;
+	int kind;
+	int x, z;             /* world x and depth z, in 1/16 pixel */
+	int vx, vz;           /* knockback velocity, in 1/16 pixel per frame */
+	int facing;           /* +1 faces right, -1 faces left */
+	int hp, maxhp;
+	int state;
+	int timer;            /* frames spent in the current state */
+	int anim;             /* walk / idle animation counter */
+	int atk;              /* attack id */
+	int hitDone;          /* hit already applied for this attack */
+	int flash;            /* white hit flash frames */
+	int invuln;           /* invulnerable frames */
+	int cooldown;         /* AI attack cooldown */
+	int side;             /* AI preferred side of the hero: -1 left, +1 right */
+	int zoff;             /* AI preferred depth offset, in pixels */
+	int delay;            /* spawn delay before this enemy starts moving */
+	int lieFlip;          /* direction the body lies in when knocked out */
+} Ent;
+
+typedef struct { unsigned char kind, count; } SpawnGroup;
+typedef struct { short lockX; unsigned char ngroups; SpawnGroup groups[4]; } Wave;
+
+typedef struct { int active; int x, z, y; int life, maxLife, type; u16 col; } Fx;
+
+/* ------------------------------------------------------------ wave table --- */
+static const Wave waves[WAVE_COUNT] = {
+	{ 150, 1, { { K_GRUNT, 3 } } },
+	{ 430, 2, { { K_GRUNT, 2 }, { K_GRUNT, 2 } } },
+	{ 720, 2, { { K_GRUNT, 2 }, { K_GRUNT, 2 }, { K_BRUISER, 1 } } },
+	{ 1010, 3, { { K_GRUNT, 2 }, { K_BRUISER, 1 }, { K_GRUNT, 2 } } },
+	{ 1344, 2, { { K_GRUNT, 2 }, { K_BOSS, 1 } } },
+};
+
+/* player attacks: duration, hit frame, reach, damage, knockback, knockdown */
+typedef struct { int dur, hit, reach, dmg, knock, down; } AtkDef;
+static const AtkDef hero_atk[4] = {
+	{ 14, 4, 28, 8, 46, 0 },      /* jab          */
+	{ 14, 5, 30, 8, 56, 0 },      /* cross        */
+	{ 22, 8, 36, 14, 120, 1 },    /* roundhouse   */
+	{ 28, 6, 34, 16, 130, 1 },    /* jump kick    */
+};
+#define ATK_SPECIAL 4
+#define SPECIAL_DUR 34
+#define SPECIAL_HIT 10
+#define SPECIAL_RADIUS 86
+#define SPECIAL_DMG 30
+
+/* enemy stats: hp, walk x, walk z, reach, damage, hit frame, duration, cooldown, score, weight, stun */
+typedef struct { int hp, sx, sz, reach, dmg, hit, dur, cd, score, weight, stun; } EnemyDef;
+static const EnemyDef enemy_def[4] = {
+	{ 100, 36, 22, 0, 0, 0, 0, 0, 0, 1, 0 },          /* hero placeholder */
+	{ 22, 15, 12, 32, 8, 8, 22, 55, 100, 1, 14 },     /* grunt   */
+	{ 60, 10, 8, 36, 14, 10, 30, 70, 250, 2, 8 },     /* bruiser */
+	{ 150, 13, 9, 40, 20, 10, 34, 46, 1000, 3, 5 },   /* boss    */
+};
+
+/* ---------------------------------------------------------------- state --- */
+static u16 fbMain[SCREEN_W * SCREEN_H];
+static u16 fbSub[SCREEN_W * SCREEN_H];
+
+static Ent ents[MAX_ENT];
+static Ent *hero;
+static Fx fx[16];
+
+static int gameState = GS_TITLE;
+static int frameCount;
+static int stageFrames;
+static int camX;
+static int score;
+static int ownedScore;        /* score banked at wave clears, for retry */
+static int specialMeter;      /* 0..100 */
+static int comboStage, comboTimer;
+static int waveIndex, waveState, groupIndex, groupTimer;
+static int shake, whiteFlash;
+static int bannerTimer, bannerTimer2;
+static char bannerLine[40];
+static char bannerSub[40];
+static int goArrow;
+static int resultDelay;
+static int winBonus;
+static int loseAnim;
+
+/* touch buttons (also drawn on the bottom screen) */
+#define PAD_CX 58
+#define PAD_CY 130
+#define PAD_HALF 14
+#define BTN_A_X 208
+#define BTN_A_Y 128
+#define BTN_A_R 19
+#define BTN_B_X 160
+#define BTN_B_Y 148
+#define BTN_B_R 14
+#define BTN_R_X 210
+#define BTN_R_Y 88
+#define BTN_R_R 14
+#define BTN_ST_X 108
+#define BTN_ST_Y 72
+#define BTN_ST_W 40
+#define BTN_ST_H 14
+static int touchPadDir;       /* bit 0 up, 1 right, 2 down, 3 left */
+static int touchA, touchB, touchR, touchStart;
+static int uiPadDir, uiA, uiB, uiR, uiStart;   /* for highlighting */
+
+/* -------------------------------------------------------------- utility --- */
+static u32 hash32(u32 n)
+{
+	n = (n << 13) ^ n;
+	return (n * (n * n * 15731u + 789221u) + 1376312589u) & 0x7fffffffu;
+}
+
+static int clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static int iabs(int v) { return v < 0 ? -v : v; }
+
+static void play_sfx(const s8 *data, int len, int vol)
+{
+	soundPlaySample(data, SoundFormat_8Bit, len, 11025, vol, 64, false, 0);
+}
+
+/* Music runs on its own sound channel (0) as a looping sample. The sound
+ * effects ask libnds for a free channel, so they never stop the music. */
+#define MUS_CH   0
+#define MUS_VOL  74
+enum { MUS_TITLE = 0, MUS_STAGE, MUS_BOSS };
+
+static int musicTrack = -1;   /* track now playing, -1 = silence */
+
+static void music_stop(void)
+{
+	soundStop(1u << MUS_CH);
+	musicTrack = -1;
+}
+
+static void music_play(int track)
+{
+	static const s8 *const data[3] = { mus_title, mus_stage, mus_boss };
+	static const unsigned lens[3] = { sizeof(mus_title), sizeof(mus_stage), sizeof(mus_boss) };
+	if (track == musicTrack) return;
+	music_stop();
+	if (track < 0) return;
+	soundPreparePcm(MUS_CH | SOUND_START, MUS_VOL << 4, 64, soundTimerFromHz(11025),
+	                SoundMode_Repeat, SoundFmt_Pcm8, data[track], 0, (unsigned)lens[track] >> 2);
+	musicTrack = track;
+}
+
+/* Pause keeps the loop running but silent, so it resumes in place. */
+static void music_mute(int mute)
+{
+	if (musicTrack < 0) return;
+	soundChSetVolume(MUS_CH, (unsigned)((mute ? 0 : MUS_VOL) << 4));
+}
+
+/* Tiny fixed-width number formatting (iprintf in libnds ignores width flags). */
+static char *put_str(char *d, const char *t)
+{
+	while (*t) *d++ = *t++;
+	return d;
+}
+
+static char *put_num(char *d, int v, int digits)
+{
+	char t[12];
+	int n = 0, i;
+	if (v < 0) { *d++ = '-'; v = -v; }
+	do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v > 0 && n < 10);
+	while (n < digits) t[n++] = '0';
+	for (i = n - 1; i >= 0; i--) *d++ = t[i];
+	return d;
+}
+
+static void fmt_label_num(char *b, const char *label, int v, int digits)
+{
+	char *d = put_str(b, label);
+	d = put_num(d, v, digits);
+	*d = 0;
+}
+
+static void set_banner(const char *line, const char *sub, int frames)
+{
+	int i;
+	for (i = 0; line[i] && i < 39; i++) bannerLine[i] = line[i];
+	bannerLine[i] = 0;
+	for (i = 0; sub && sub[i] && i < 39; i++) bannerSub[i] = sub[i];
+	bannerSub[i] = 0;
+	bannerTimer = frames;
+	bannerTimer2 = frames;
+}
+
+static const u16 *kind_pal(int kind)
+{
+	switch (kind) {
+	case K_GRUNT: return pal_grunt;
+	case K_BRUISER: return pal_bruiser;
+	case K_BOSS: return pal_boss;
+	default: return pal_hero;
+	}
+}
+
+/* --------------------------------------------------------- sprite frames --- */
+static const Sprite *hero_frame(const Ent *e)
+{
+	switch (e->state) {
+	case ST_ATTACK:
+		return (e->atk == 2 || e->atk == 3) ? &spr_hero_kick : &spr_hero_punch;
+	case ST_JUMP: return &spr_hero_jump;
+	case ST_SPECIAL: return &spr_hero_punch;
+	case ST_HURT: return &spr_hero_hurt;
+	case ST_WALK: return ((e->anim / 6) & 1) ? &spr_hero_walk1 : &spr_hero_walk2;
+	default: return &spr_hero_idle;
+	}
+}
+
+static const Sprite *enemy_frame(const Ent *e)
+{
+	int step = (e->anim / 7) & 1;
+	if (e->state == ST_HURT || e->state == ST_DOWN) {
+		switch (e->kind) {
+		case K_BRUISER: return &spr_bruiser_hurt;
+		case K_BOSS: return &spr_boss_hurt;
+		default: return &spr_grunt_hurt;
+		}
+	}
+	if (e->state == ST_ATTACK) {
+		switch (e->kind) {
+		case K_BRUISER: return &spr_bruiser_punch;
+		case K_BOSS: return &spr_boss_punch;
+		default: return &spr_grunt_punch;
+		}
+	}
+	if (e->state == ST_WALK) {
+		switch (e->kind) {
+		case K_BRUISER: return &spr_bruiser_walk1;
+		case K_BOSS: return step ? &spr_boss_walk1 : &spr_boss_walk2;
+		default: return step ? &spr_grunt_walk1 : &spr_grunt_walk2;
+		}
+	}
+	switch (e->kind) {
+	case K_BRUISER: return &spr_bruiser_idle;
+	case K_BOSS: return &spr_boss_idle;
+	default: return &spr_grunt_idle;
+	}
+}
+
+/* ------------------------------------------------------------- effects ----- */
+static void add_fx(int type, int wx, int z, int y, int life, u16 col)
+{
+	int i;
+	for (i = 0; i < 16; i++) {
+		if (!fx[i].active) {
+			fx[i].active = 1;
+			fx[i].type = type;
+			fx[i].x = wx;
+			fx[i].z = z;
+			fx[i].y = y;
+			fx[i].life = life;
+			fx[i].maxLife = life;
+			fx[i].col = col;
+			return;
+		}
+	}
+}
+
+static int count_enemies(void)
+{
+	int i, n = 0;
+	for (i = 0; i < MAX_ENT; i++)
+		if (ents[i].active && ents[i].kind != K_HERO) n++;
+	return n;
+}
+
+static Ent *nearest_enemy(int wx, int z)
+{
+	int i, best = -1, bestD = 0x7fffffff;
+	for (i = 0; i < MAX_ENT; i++) {
+		Ent *e = &ents[i];
+		int d;
+		if (!e->active || e->kind == K_HERO || e->state == ST_DOWN) continue;
+		d = iabs(e->x - wx) + iabs(e->z - z) * 2;
+		if (d < bestD) { bestD = d; best = i; }
+	}
+	return best < 0 ? 0 : &ents[best];
+}
+
+/* ------------------------------------------------------------- spawning ---- */
+static Ent *spawn_ent(int kind, int worldXpx, int zpx, int facing, int delay)
+{
+	int i;
+	for (i = 0; i < MAX_ENT; i++) {
+		Ent *e = &ents[i];
+		if (!e->active) {
+			const EnemyDef *d = &enemy_def[kind];
+			e->active = 1;
+			e->kind = kind;
+			e->x = worldXpx * FP;
+			e->z = clamp(zpx, 0, Z_MAX) * FP;
+			e->vx = e->vz = 0;
+			e->facing = facing >= 0 ? 1 : -1;
+			e->hp = e->maxhp = kind == K_HERO ? HERO_MAX_HP : d->hp;
+			e->state = ST_IDLE;
+			e->timer = 0;
+			e->anim = (int)(hash32((u32)(worldXpx * 31 + kind * 7)) % 64);
+			e->atk = 0;
+			e->hitDone = 0;
+			e->flash = 0;
+			e->invuln = 0;
+			e->cooldown = 20 + (int)(hash32((u32)(worldXpx + kind)) % 40);
+			e->side = (i & 1) ? 1 : -1;
+			e->zoff = (int)(hash32((u32)(worldXpx * 13 + i)) % 15) - 7;
+			e->delay = delay;
+			e->lieFlip = 0;
+			return e;
+		}
+	}
+	return 0;
+}
+
+static void spawn_group(int index)
+{
+	const Wave *w = &waves[waveIndex];
+	int g, n, k = 0;
+	if (index >= w->ngroups) return;
+	g = index;
+	for (n = 0; n < w->groups[g].count; n++) {
+		int kind = w->groups[g].kind;
+		int rightSide = ((k + waveIndex + n) & 1) == 0;
+		int wx, z, delay;
+		if (kind == K_BOSS) {
+			wx = camX + 262;
+			z = 18;
+			delay = 30;
+		} else if (rightSide) {
+			wx = camX + 262 + n * 18;
+			z = 6 + (int)(hash32((u32)(waveIndex * 17 + index * 5 + n * 3 + 1)) % 26);
+			delay = 8 + n * 22;
+		} else {
+			wx = camX - 10 - n * 18;
+			z = 6 + (int)(hash32((u32)(waveIndex * 23 + index * 7 + n * 5 + 2)) % 26);
+			delay = 12 + n * 22;
+		}
+		spawn_ent(kind, wx, z, rightSide ? -1 : 1, delay);
+		k++;
+	}
+}
+
+/* ------------------------------------------------------------- game reset -- */
+static void start_game(void)
+{
+	int i;
+	for (i = 0; i < MAX_ENT; i++) ents[i].active = 0;
+	for (i = 0; i < 16; i++) fx[i].active = 0;
+	hero = &ents[0];
+	spawn_ent(K_HERO, 40, 20, 1, 0);
+	camX = 0;
+	score = 0;
+	ownedScore = 0;
+	specialMeter = 0;
+	comboStage = 0;
+	comboTimer = 0;
+	stageFrames = 0;
+	waveIndex = 0;
+	waveState = WS_WALK;
+	groupIndex = 0;
+	groupTimer = 0;
+	shake = 0;
+	whiteFlash = 0;
+	goArrow = 0;
+	resultDelay = 0;
+	winBonus = 0;
+	loseAnim = 0;
+	bannerTimer = 0;
+	set_banner("NEON ALLEY", "STAGE 1", 90);
+	music_play(MUS_STAGE);
+	gameState = GS_PLAY;
+}
+
+/* -------------------------------------------------------- combat helpers --- */
+static void damage_enemy(Ent *e, Ent *from, int dmg, int knock, int down)
+{
+	const EnemyDef *d = &enemy_def[e->kind];
+	int dir = (e->x >= from->x) ? 1 : -1;
+	int k = knock * 16 / d->weight;
+	if (e->kind == K_BOSS) k = (knock * FP) / 6;
+	e->hp -= dmg;
+	e->flash = 4;
+	if (from->kind == K_HERO) {
+		specialMeter += 7;
+		if (specialMeter > 100) specialMeter = 100;
+	}
+	add_fx(0, e->x, e->z, -20, 7, COL_WHITE);
+	if (e->hp <= 0) {
+		e->hp = 0;
+		e->state = ST_DOWN;
+		e->timer = 0;
+		e->vx = dir * k * 3 / 2;
+		e->lieFlip = dir < 0 ? 1 : 0;
+		score += d->score;
+		add_fx(0, e->x, e->z, -26, 10, RGB(255, 224, 96));
+		play_sfx(sfx_ko, sfx_ko_len, 100);
+		if (e->kind == K_BOSS) {
+			shake = 14;
+			set_banner("K.O.!", "BARON VEX IS DOWN", 110);
+		}
+	} else if (down) {
+		e->state = ST_DOWN;
+		e->timer = 0;
+		e->vx = dir * k * 3 / 2;
+		e->lieFlip = dir < 0 ? 1 : 0;
+		play_sfx(sfx_heavy, sfx_heavy_len, 116);
+	} else {
+		e->state = ST_HURT;
+		e->timer = d->stun;
+		e->vx = dir * k;
+		play_sfx(sfx_hit, sfx_hit_len, 108);
+	}
+}
+
+static void hurt_hero(Ent *from, int dmg, int knock)
+{
+	int dir = (hero->x >= from->x) ? 1 : -1;
+	if (hero->invuln > 0 || hero->state == ST_SPECIAL) return;
+	hero->hp -= dmg;
+	hero->flash = 4;
+	hero->state = ST_HURT;
+	hero->timer = 16;
+	hero->invuln = 46;
+	hero->vx = dir * knock;
+	specialMeter += 5;
+	if (specialMeter > 100) specialMeter = 100;
+	shake = dmg >= 14 ? 8 : 5;
+	comboStage = 0;
+	add_fx(0, hero->x, hero->z, -20, 7, RGB(255, 120, 120));
+	play_sfx(sfx_hurt, sfx_hurt_len, 112);
+	if (hero->hp <= 0) {
+		hero->hp = 0;
+		loseAnim = 1;
+	}
+}
+
+/* Player attack hits every enemy in reach in front. */
+static void hero_attack_hit(Ent *p)
+{
+	int i;
+	const AtkDef *a;
+	int reach;
+	if (p->atk == ATK_SPECIAL) {
+		int r = SPECIAL_RADIUS * FP;
+		shake = 12;
+		whiteFlash = 3;
+		add_fx(1, p->x, p->z, 0, 16, RGB(120, 240, 255));
+		add_fx(1, p->x, p->z, 0, 20, RGB(255, 255, 255));
+		play_sfx(sfx_special, sfx_special_len, 120);
+		for (i = 0; i < MAX_ENT; i++) {
+			Ent *e = &ents[i];
+			int dx, dz;
+			if (!e->active || e->kind == K_HERO || e->state == ST_DOWN) continue;
+			dx = iabs(e->x - p->x);
+			dz = iabs(e->z - p->z);
+			if (dx <= r && dz <= 26 * FP) damage_enemy(e, p, SPECIAL_DMG, 120, 1);
+		}
+		return;
+	}
+	a = &hero_atk[p->atk];
+	reach = a->reach;
+	play_sfx(sfx_swing, sfx_swing_len, 80);
+	for (i = 0; i < MAX_ENT; i++) {
+		Ent *e = &ents[i];
+		int dx, dz, inFront;
+		if (!e->active || e->kind == K_HERO || e->state == ST_DOWN) continue;
+		dx = e->x - p->x;
+		dz = iabs(e->z - p->z);
+		if (dz > 11 * FP) continue;
+		inFront = (p->facing > 0) ? (dx >= -6 * FP && dx <= reach * FP) : (dx <= 6 * FP && dx >= -reach * FP);
+		if (inFront) {
+			damage_enemy(e, p, a->dmg, a->knock, a->down);
+			if (a->down) { shake = 7; whiteFlash = 1; }
+		}
+	}
+}
+
+/* ------------------------------------------------------------ hero update -- */
+static void update_hero(Ent *p, u32 held, u32 down)
+{
+	const EnemyDef *d = &enemy_def[K_HERO];
+	int minX = (camX + 14) * FP;
+	int maxX;
+	int moving = 0;
+	(void)d;
+
+	/* knockback drift */
+	p->x += p->vx; p->z += p->vz;
+	if (p->vx > 0) p->vx -= p->vx / 5 + 1; else if (p->vx < 0) p->vx -= p->vx / 5 - 1;
+	if (p->vz > 0) p->vz -= p->vz / 5 + 1; else if (p->vz < 0) p->vz -= p->vz / 5 - 1;
+
+	if (p->flash > 0) p->flash--;
+	if (p->invuln > 0) p->invuln--;
+	if (comboTimer > 0) { comboTimer--; if (comboTimer == 0) comboStage = 0; }
+
+	if (waveState == WS_FIGHT) maxX = (camX + SCREEN_W - 18) * FP;
+	else maxX = (STAGE_W - 18) * FP;
+
+	switch (p->state) {
+	case ST_IDLE:
+	case ST_WALK:
+		/* movement */
+		if (held & (KEY_LEFT | KEY_LEFT)) {
+			p->x -= 36; p->facing = -1; moving = 1;
+		} else if (held & (KEY_RIGHT | KEY_RIGHT)) {
+			p->x += 36; p->facing = 1; moving = 1;
+		}
+		if (held & (KEY_UP | KEY_UP)) { p->z -= 22; moving = 1; }
+		else if (held & (KEY_DOWN | KEY_DOWN)) { p->z += 22; moving = 1; }
+
+		/* attack */
+		if (down & (KEY_A | KEY_A)) {
+			p->state = ST_ATTACK;
+			p->atk = comboStage;
+			p->timer = 0;
+			p->hitDone = 0;
+			p->vx = p->vz = 0;
+			if (!(held & (KEY_LEFT | KEY_RIGHT))) {
+				Ent *n = nearest_enemy(p->x, p->z);
+				if (n) p->facing = (n->x >= p->x) ? 1 : -1;
+			}
+		} else if (down & (KEY_B | KEY_B)) {
+			p->state = ST_JUMP;
+			p->timer = 0;
+			play_sfx(sfx_jump, sfx_jump_len, 80);
+		} else if ((down & (KEY_R | KEY_R)) && specialMeter >= 100) {
+			p->state = ST_SPECIAL;
+			p->atk = ATK_SPECIAL;
+			p->timer = 0;
+			p->hitDone = 0;
+			p->invuln = SPECIAL_DUR + 12;
+			specialMeter = 0;
+			p->vx = p->vz = 0;
+		}
+		if (p->state == ST_IDLE || p->state == ST_WALK) {
+			p->state = moving ? ST_WALK : ST_IDLE;
+			if (moving) p->anim++; else p->anim = 0;
+		}
+		break;
+
+	case ST_ATTACK: {
+		const AtkDef *a = &hero_atk[p->atk];
+		p->timer++;
+		if (!p->hitDone && p->timer >= a->hit) { p->hitDone = 1; hero_attack_hit(p); }
+		if (p->timer >= a->dur) {
+			p->state = ST_IDLE;
+			p->timer = 0;
+			comboStage = (p->atk < 2) ? p->atk + 1 : 0;
+			comboTimer = 24;
+		}
+		break;
+	}
+
+	case ST_JUMP:
+		p->timer++;
+		if (held & (KEY_LEFT | KEY_LEFT)) { p->x -= 20; p->facing = -1; }
+		else if (held & (KEY_RIGHT | KEY_RIGHT)) { p->x += 20; p->facing = 1; }
+		if (held & (KEY_UP | KEY_UP)) p->z -= 12;
+		else if (held & (KEY_DOWN | KEY_DOWN)) p->z += 12;
+		if ((down & (KEY_A | KEY_A)) && p->timer >= 3) {
+			p->state = ST_ATTACK;
+			p->atk = 3;
+			p->timer = 0;
+			p->hitDone = 0;
+		} else if (p->timer >= 34) {
+			p->state = ST_IDLE;
+			p->timer = 0;
+		}
+		break;
+
+	case ST_HURT:
+		if (p->timer > 0) p->timer--;
+		if (p->timer == 0) { p->state = ST_IDLE; p->vx = p->vz = 0; }
+		break;
+
+	case ST_SPECIAL:
+		p->timer++;
+		if (!p->hitDone && p->timer >= SPECIAL_HIT) { p->hitDone = 1; hero_attack_hit(p); }
+		if (p->timer >= SPECIAL_DUR) { p->state = ST_IDLE; p->timer = 0; }
+		break;
+
+	default:
+		p->state = ST_IDLE;
+		break;
+	}
+
+	p->x = clamp(p->x, minX, maxX);
+	p->z = clamp(p->z, 0, Z_MAX * FP);
+	p->anim &= 0x3fffffff;
+}
+
+/* ----------------------------------------------------------- enemy update -- */
+static int ai_attack_ready(Ent *e, Ent *p)
+{
+	const EnemyDef *d = &enemy_def[e->kind];
+	int dx = (p->x - e->x) / FP;
+	int dz = iabs((p->z - e->z) / FP);
+	int adx = iabs(dx);
+	if (e->kind == K_BOSS) return adx <= d->reach - 4 && dz <= 12;
+	return adx <= d->reach - 6 && dz <= 10;
+}
+
+static void update_enemy(Ent *e, Ent *p)
+{
+	const EnemyDef *d = &enemy_def[e->kind];
+	int px = e->x / FP, pz = e->z / FP;
+	int ppx = p->x / FP, ppz = p->z / FP;
+	int dx, dz, adz;
+	int targetX, targetZ;
+	int moving = 0;
+
+	/* knockback drift */
+	e->x += e->vx; e->z += e->vz;
+	if (e->vx > 0) e->vx -= e->vx / 5 + 1; else if (e->vx < 0) e->vx -= e->vx / 5 - 1;
+	if (e->vz > 0) e->vz -= e->vz / 5 + 1; else if (e->vz < 0) e->vz -= e->vz / 5 - 1;
+
+	if (e->flash > 0) e->flash--;
+	if (e->invuln > 0) e->invuln--;
+	if (e->cooldown > 0) e->cooldown--;
+
+	if (e->state == ST_DOWN) {
+		e->timer++;
+		e->x = clamp(e->x, -40 * FP, (STAGE_W + 40) * FP);
+		e->z = clamp(e->z, 0, Z_MAX * FP);
+		if (e->timer >= (e->hp <= 0 ? 54 : 64)) {
+			if (e->hp <= 0) {
+				e->active = 0;
+			} else {
+				e->state = ST_IDLE;
+				e->timer = 0;
+				e->invuln = 26;
+				e->vx = e->vz = 0;
+				e->cooldown = 26;
+			}
+		}
+		return;
+	}
+
+	if (e->state == ST_HURT) {
+		if (e->timer > 0) e->timer--;
+		e->x = clamp(e->x, -40 * FP, (STAGE_W + 40) * FP);
+		e->z = clamp(e->z, 0, Z_MAX * FP);
+		if (e->timer == 0) { e->state = ST_IDLE; e->vx = e->vz = 0; }
+		return;
+	}
+
+	if (e->state == ST_ATTACK) {
+		e->timer++;
+		if (!e->hitDone && e->timer >= d->hit) {
+			int hx = (p->x - e->x) / FP;
+			int hz = iabs((p->z - e->z) / FP);
+			int front = (e->facing > 0) ? (hx >= -8 && hx <= d->reach + 4) : (hx <= 8 && hx >= -(d->reach + 4));
+			e->hitDone = 1;
+			play_sfx(sfx_swing, sfx_swing_len, 64);
+			if (front && hz <= 12) {
+				hurt_hero(e, d->dmg, e->kind == K_BOSS ? 110 : (e->kind == K_BRUISER ? 84 : 56));
+			}
+		}
+		if (e->timer >= d->dur) {
+			e->state = ST_IDLE;
+			e->timer = 0;
+			e->cooldown = d->cd + (int)(hash32((u32)(frameCount + e->x)) % 34);
+		}
+		return;
+	}
+
+	/* idle / walk: chase the hero */
+	if (e->delay > 0) { e->delay--; e->state = ST_IDLE; return; }
+
+	dx = ppx - px;
+	dz = ppz - pz;
+	adz = iabs(dz);
+	e->facing = dx >= 0 ? 1 : -1;
+
+	if (e->kind == K_BOSS) {
+		/* the boss walks straight at the hero */
+		targetX = ppx + (e->side < 0 ? -1 : 1) * (d->reach - 14);
+		targetZ = ppz + e->zoff / 3;
+	} else {
+		targetX = ppx + e->side * (d->reach - 14);
+		targetZ = ppz + e->zoff;
+	}
+	targetZ = clamp(targetZ, 0, Z_MAX);
+
+	if (px < targetX - 1) { e->x += d->sx; moving = 1; }
+	else if (px > targetX + 1) { e->x -= d->sx; moving = 1; }
+	if (pz < targetZ - 1) { e->z += d->sz; moving = 1; }
+	else if (pz > targetZ + 1) { e->z -= d->sz; moving = 1; }
+
+	e->x = clamp(e->x, -40 * FP, (STAGE_W + 40) * FP);
+	e->z = clamp(e->z, 0, Z_MAX * FP);
+
+	/* do not crowd the hero if the hero is not there yet */
+	if (e->delay == 0 && e->cooldown <= 0 && !loseAnim && ai_attack_ready(e, p) && adz <= 12 && e->invuln <= 0) {
+		e->state = ST_ATTACK;
+		e->timer = 0;
+		e->hitDone = 0;
+		e->vx = e->vz = 0;
+		e->anim = 0;
+		return;
+	}
+
+	e->state = moving ? ST_WALK : ST_IDLE;
+	if (moving) e->anim++;
+}
+
+/* keep enemies from standing inside each other (depth nudge) */
+static void separate_enemies(void)
+{
+	int i, j;
+	for (i = 1; i < MAX_ENT; i++) {
+		Ent *a = &ents[i];
+		if (!a->active || a->state == ST_DOWN) continue;
+		for (j = i + 1; j < MAX_ENT; j++) {
+			Ent *b = &ents[j];
+			int dx, dz;
+			if (!b->active || b->state == ST_DOWN) continue;
+			dx = iabs(a->x - b->x) / FP;
+			dz = iabs(a->z - b->z) / FP;
+			if (dx < 12 && dz < 7) {
+				int dir = (b->z >= a->z) ? 1 : -1;
+				b->z = clamp(b->z + dir * 12, 0, Z_MAX * FP);
+				a->z = clamp(a->z - dir * 6, 0, Z_MAX * FP);
+			}
+		}
+	}
+}
+
