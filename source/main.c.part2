@@ -1,0 +1,549 @@
+/* ------------------------------------------------------------ wave update -- */
+static void update_waves(void)
+{
+	const Wave *w = &waves[waveIndex];
+	int alive = count_enemies();
+	int target;
+	int i;
+
+	if (waveState == WS_WALK) {
+		target = clamp((hero->x / FP) - 108, 0, CAM_MAX);
+		if (camX < target) camX += (target - camX) < 3 ? (target - camX) : 3;
+		else if (camX > target) camX -= (camX - target) < 3 ? (camX - target) : 3;
+		if (camX >= w->lockX) {
+			char line[24];
+			camX = w->lockX;
+			waveState = WS_FIGHT;
+			groupIndex = 1;
+			groupTimer = 0;
+			goArrow = 0;
+			spawn_group(0);
+			/* "WAVE n" banner */
+			line[0] = 'W'; line[1] = 'A'; line[2] = 'V'; line[3] = 'E'; line[4] = ' ';
+			line[5] = (char)('1' + waveIndex); line[6] = 0;
+			if (waveIndex == WAVE_COUNT - 1) {
+				/* final wave: banner is set when the boss walks in */
+				bannerTimer = 0;
+			} else {
+				set_banner(line, "", 70);
+			}
+		}
+	} else {
+		camX = w->lockX;
+		if (groupTimer < 1000) groupTimer++;
+		if (groupIndex < w->ngroups) {
+			int pendingBoss = w->groups[groupIndex].kind == K_BOSS;
+			int need = pendingBoss ? 0 : 1;
+			if (alive <= need && groupTimer > 34) {
+				if (pendingBoss) {
+					set_banner("BARON VEX", "BOSS OF THE CHROME SYNDICATE", 110);
+					music_play(MUS_BOSS);
+					play_sfx(sfx_boss, sfx_boss_len, 120);
+				}
+				spawn_group(groupIndex);
+				groupIndex++;
+				groupTimer = 0;
+			}
+		} else if (alive == 0) {
+			/* wave cleared */
+			if (waveIndex >= WAVE_COUNT - 1) {
+				gameState = GS_WIN;
+				winBonus = (300 - stageFrames / 60) * 10;
+				if (winBonus < 0) winBonus = 0;
+				score += winBonus + 500;
+				resultDelay = 0;
+				music_stop();
+				play_sfx(sfx_win, sfx_win_len, 120);
+				set_banner("", "", 0);
+			} else {
+				score += 200;
+				hero->hp += 20;
+				if (hero->hp > HERO_MAX_HP) hero->hp = HERO_MAX_HP;
+				waveIndex++;
+				waveState = WS_WALK;
+				goArrow = 110;
+				set_banner("GO!", "WAVE CLEAR   HP +20", 70);
+				play_sfx(sfx_clear, sfx_clear_len, 110);
+			}
+		}
+	}
+
+	for (i = 0; i < 16; i++) {
+		if (fx[i].active) { if (--fx[i].life <= 0) fx[i].active = 0; }
+	}
+	if (bannerTimer > 0) bannerTimer--;
+	if (bannerTimer2 > 0) bannerTimer2--;
+	if (goArrow > 0) goArrow--;
+	if (shake > 0) shake--;
+	if (whiteFlash > 0) whiteFlash--;
+}
+
+/* ====================================================================== */
+/*                              RENDERING                                 */
+/* ====================================================================== */
+
+static const int mid_spacing = 84;
+static const char *const sign_names[] = { "NOODLES", "ARCADE", "24H", "MOTEL", "DOJO", "RAMEN", "KARAOKE" };
+static const u16 sign_cols[4] = { RGB(255, 84, 168), RGB(72, 224, 255), RGB(255, 224, 72), RGB(120, 255, 128) };
+
+static void draw_sky(u16 *fb)
+{
+	int x, y;
+	for (y = 0; y < 140; y++) {
+		int r, g, b, t;
+		u16 c;
+		u16 *row = fb + y * SCREEN_W;
+		if (y < 92) {
+			t = y * 256 / 92;
+			r = 10 + (72 - 10) * t / 256;
+			g = 8 + (24 - 8) * t / 256;
+			b = 38 + (98 - 38) * t / 256;
+		} else {
+			t = (y - 92) * 256 / 40;
+			if (t > 256) t = 256;
+			r = 72 + (212 - 72) * t / 256;
+			g = 24 + (98 - 24) * t / 256;
+			b = 98 + (110 - 98) * t / 256;
+		}
+		c = RGB(r, g, b);
+		for (x = 0; x < SCREEN_W; x++) row[x] = c;
+	}
+}
+
+static void draw_moon_stars(u16 *fb, int camX, int frame)
+{
+	int i;
+	int sun = 32;
+	for (i = 0; i < 52; i++) {
+		u32 h = hash32((u32)(i * 131 + 7));
+		int sx = (int)((h % 256) + 256 - (camX / 10) % 256) % 256;
+		int sy = (int)((h >> 8) % 84);
+		int tw = (int)((h >> 16) % 40);
+		if (((frame / 8 + (int)(h >> 20)) % 20) > 17) continue;
+		gfx_pixel(fb, sx, sy, tw < 20 ? RGB(180, 180, 220) : RGB(250, 244, 255));
+	}
+	/* moon with a soft glow */
+	sun = 150 - camX / 40;
+	gfx_circle(fb, sun, 22, 19, RGB(120, 86, 140));
+	gfx_circle(fb, sun, 22, 16, RGB(246, 232, 184));
+	gfx_circle(fb, sun, 22, 13, RGB(255, 244, 206));
+	gfx_circle(fb, sun - 5, 18, 3, RGB(236, 216, 164));
+	gfx_circle(fb, sun + 4, 28, 2, RGB(236, 216, 164));
+}
+
+static void draw_skyline(u16 *fb, int camX)
+{
+	int scroll = camX / 4;
+	int i, i0 = scroll / 30 - 1, i1 = (scroll + SCREEN_W) / 30 + 1;
+	for (i = i0; i <= i1; i++) {
+		u32 h = hash32((u32)(i * 7 + 11));
+		int bw = 18 + (int)(h % 12);
+		int bh = 28 + (int)((h >> 8) % 48);
+		int bx = i * 30 + (int)((h >> 4) % 6) - scroll;
+		int top = 128 - bh;
+		int wx, wy;
+		u16 body = ((h >> 12) & 1) ? RGB(44, 28, 78) : RGB(34, 22, 62);
+		gfx_rect(fb, bx, top, bw, bh + 2, body);
+		gfx_hline(fb, bx, top, bw, RGB(74, 48, 118));
+		if ((h >> 16) & 1) gfx_vline(fb, bx + bw / 2, top - 9, 9, RGB(56, 38, 90));
+		for (wy = top + 5; wy < 120; wy += 7) {
+			for (wx = bx + 3; wx < bx + bw - 3; wx += 5) {
+				u32 wh = hash32((u32)(i * 131 + wy * 17 + wx));
+				if ((wh % 5) < 2) {
+					u16 c = ((wh >> 4) & 3) ? RGB(236, 190, 110) : RGB(120, 210, 236);
+					gfx_rect(fb, wx, wy, 2, 3, c);
+				}
+			}
+		}
+	}
+}
+
+static void draw_street(u16 *fb, int camX)
+{
+	int scroll = camX / 2;
+	int i, i0 = scroll / mid_spacing - 1, i1 = (scroll + SCREEN_W) / mid_spacing + 1;
+	int signIdx = 0;
+	for (i = i0; i <= i1; i++) {
+		u32 h = hash32((u32)(i * 53 + 101));
+		int bw = 62 + (int)(h % 12);
+		int bh = 50 + (int)((h >> 4) % 26);
+		int bx = i * mid_spacing + (int)((h >> 8) % 8) - scroll;
+		int top = 132 - bh;
+		int k;
+		u16 wall = ((h >> 12) & 1) ? RGB(28, 18, 52) : RGB(36, 22, 60);
+		gfx_rect(fb, bx, top, bw, bh + 4, wall);
+		gfx_rect(fb, bx, top, bw, 3, RGB(64, 42, 104));
+		gfx_rect(fb, bx + bw - 4, top + 3, 4, bh, RGB(20, 12, 40));
+		/* roof clutter */
+		gfx_rect(fb, bx + 8, top - 6, 12, 6, RGB(30, 20, 54));
+		gfx_rect(fb, bx + bw - 22, top - 9, 8, 9, RGB(26, 16, 48));
+		/* upper windows */
+		for (k = 0; k < 5; k++) {
+			int wx2 = bx + 7 + k * 11;
+			u32 wh = hash32((u32)(i * 71 + k * 13 + 5));
+			if (wx2 + 7 < bx + bw - 6) {
+				gfx_rect(fb, wx2, top + 8, 7, 9, (wh & 1) ? RGB(120, 104, 70) : RGB(48, 34, 76));
+				if ((wh & 3) == 0) gfx_rect(fb, wx2, top + 8, 7, 9, RGB(236, 190, 110));
+			}
+		}
+		/* neon sign */
+		if ((h >> 15) & 1) {
+			int si = signIdx % 7;
+			int n = 0;
+			const char *nm = sign_names[si];
+			u16 col = sign_cols[signIdx & 3];
+			int tw, tx;
+			while (nm[n]) n++;
+			tw = (n * 6 - 1);
+			tx = bx + (bw - tw) / 2;
+			gfx_rect(fb, tx - 4, top + 21, tw + 8, 11, RGB(16, 10, 32));
+			gfx_frame(fb, tx - 4, top + 21, tw + 8, 11, col);
+			gfx_text(fb, tx + 1, top + 24, nm, RGB(20, 12, 40), 1);
+			gfx_text(fb, tx, top + 23, nm, col, 1);
+			signIdx++;
+		}
+		/* shop front with warm light */
+		gfx_rect(fb, bx + 6, 106, bw - 16, 22, RGB(30, 18, 44));
+		gfx_rect(fb, bx + 8, 108, bw - 22, 18, ((h >> 17) & 1) ? RGB(244, 190, 104) : RGB(120, 206, 232));
+		gfx_rect(fb, bx + 8, 108, bw - 22, 5, ((h >> 17) & 1) ? RGB(255, 224, 150) : RGB(170, 232, 250));
+		/* door */
+		gfx_rect(fb, bx + bw - 16, 110, 10, 22, RGB(22, 14, 38));
+		gfx_rect(fb, bx + bw - 14, 113, 6, 8, RGB(250, 220, 150));
+		/* awning stripes */
+		for (k = 0; k < 6; k++) {
+			if (bx + 4 + k * 9 < bx + bw - 8)
+				gfx_rect(fb, bx + 4 + k * 9, 101, 5, 4, (k & 1) ? RGB(210, 60, 90) : RGB(240, 236, 226));
+		}
+	}
+}
+
+static void draw_lamps(u16 *fb, int camX)
+{
+	int i, spacing = 172;
+	int i0 = camX / spacing - 1, i1 = (camX + SCREEN_W) / spacing + 1;
+	for (i = i0; i <= i1; i++) {
+		int x = i * spacing + 40 - camX;
+		int h = (int)(hash32((u32)(i * 19 + 3)) % 10);
+		int top = 84 + h;
+		int wx = x + (i & 1 ? -14 : 14);
+		/* pole, arm, lamp head, glow */
+		gfx_vline(fb, x, top, 132 - top, RGB(16, 12, 30));
+		gfx_vline(fb, x + 1, top, 132 - top, RGB(52, 44, 86));
+		gfx_hline(fb, i & 1 ? wx : x, top, 15, RGB(16, 12, 30));
+		gfx_rect(fb, i & 1 ? wx - 1 : x + 13, top + 1, 5, 3, RGB(255, 232, 150));
+		gfx_circle(fb, i & 1 ? wx + 1 : x + 15, top + 6, 6, RGB(120, 96, 92));
+		gfx_circle(fb, i & 1 ? wx + 1 : x + 15, top + 6, 3, RGB(190, 150, 100));
+	}
+}
+
+static void draw_floor(u16 *fb, int camX, int frame)
+{
+	int x, y;
+	/* sidewalk */
+	gfx_rect(fb, 0, 128, SCREEN_W, 14, RGB(64, 56, 96));
+	gfx_hline(fb, 0, 128, SCREEN_W, RGB(88, 78, 128));
+	gfx_hline(fb, 0, 129, SCREEN_W, RGB(52, 44, 80));
+	for (x = -(camX % 32); x < SCREEN_W; x += 32) gfx_vline(fb, x, 131, 11, RGB(50, 42, 78));
+	/* curb */
+	gfx_rect(fb, 0, 142, SCREEN_W, 4, RGB(20, 14, 36));
+	gfx_hline(fb, 0, 142, SCREEN_W, RGB(96, 84, 136));
+	/* road with depth bands */
+	gfx_rect(fb, 0, 146, SCREEN_W, 14, RGB(34, 28, 58));
+	gfx_rect(fb, 0, 160, SCREEN_W, 16, RGB(38, 32, 64));
+	gfx_rect(fb, 0, 176, SCREEN_W, 16, RGB(44, 36, 72));
+	/* lane dashes */
+	for (x = 16 - (camX % 56); x < SCREEN_W; x += 56)
+		gfx_rect(fb, x, 167, 26, 3, RGB(148, 132, 108));
+	/* neon puddles */
+	for (x = 90 - (camX % 240); x < SCREEN_W + 40; x += 240) {
+		int idx = (x + camX) / 240;
+		gfx_ellipse(fb, x, 158, 26, 5, RGB(62, 44, 100));
+		gfx_ellipse(fb, x, 158, 20, 3, RGB(88, 60, 132));
+		gfx_hline(fb, x - 12 + ((frame / 6 + idx) & 3), 157, 10, RGB(255, 110, 180));
+		gfx_hline(fb, x - 2, 160, 12, RGB(90, 220, 250));
+	}
+	/* manhole cover */
+	{
+		int mx = 430 - camX;
+		if (mx > -30 && mx < SCREEN_W + 30) {
+			gfx_ellipse(fb, mx, 170, 20, 6, RGB(22, 16, 38));
+			gfx_ellipse(fb, mx, 170, 16, 4, RGB(56, 48, 84));
+			gfx_hline(fb, mx - 10, 169, 20, RGB(92, 82, 124));
+		}
+	}
+	/* reflection streaks of the neon signs on the wet road */
+	for (y = 146; y < 164; y += 2) {
+		int sx = ((y * 37 + (camX / 2) * 3) % 190) - 20;
+		gfx_rect(fb, sx, y, 18, 1, RGB(120, 44, 104));
+		gfx_rect(fb, sx + 130, y + 1, 14, 1, RGB(40, 104, 130));
+	}
+	(void)y;
+}
+
+/* draw one fighter sprite at its world position */
+static int ent_feet_y(const Ent *e)
+{
+	return FLOOR_Y + (e->z / FP);
+}
+
+static int hero_jump_offset(const Ent *e)
+{
+	if (e->state == ST_JUMP) {
+		int t = e->timer;
+		if (t < 17) return t * 26 / 17;
+		return (33 - t) * 26 / 16;
+	}
+	if (e->state == ST_ATTACK && e->atk == 3) {
+		int t = e->timer;
+		int y = 22 - t * 22 / 22;
+		return y < 0 ? 0 : y;
+	}
+	return 0;
+}
+
+static void draw_entity_shadow(u16 *fb, const Ent *e, int sx)
+{
+	int fy = ent_feet_y(e);
+	int lift = (e->kind == K_HERO) ? hero_jump_offset(e) : 0;
+	u16 c = RGB(20, 14, 38);
+	if (lift > 0) fy -= 1;
+	gfx_ellipse(fb, sx, fy + 1, 12 - (lift > 12 ? 2 : 0), 4, c);
+}
+
+static void draw_entity(u16 *fb, const Ent *e, int sx)
+{
+	const u16 *pal = kind_pal(e->kind);
+	const Sprite *s;
+	int fy = ent_feet_y(e);
+	int yoff = 0;
+	int flip = (e->facing < 0);
+
+	/* blink while invulnerable after a hit (not during the special move) */
+	if (e->kind == K_HERO && e->invuln > 0 && e->state != ST_SPECIAL && e->state != ST_HURT && ((frameCount / 3) & 1))
+		return;
+
+	if (e->kind == K_HERO) {
+		s = hero_frame(e);
+		yoff = hero_jump_offset(e);
+	} else {
+		s = enemy_frame(e);
+	}
+
+	if (e->state == ST_DOWN) {
+		/* lying on the floor, rotated 90 degrees */
+		int top = fy - 22;
+		int lx = sx - 16;
+		if (e->lieFlip) gfx_sprite_lying(fb, lx, top + 22, s, pal, 1, e->flash > 0);
+		else gfx_sprite_lying(fb, lx - 4, top + 22, s, pal, 0, e->flash > 0);
+		return;
+	}
+
+	gfx_sprite(fb, sx - 16, fy - 30 - yoff, s, pal, flip, e->flash > 0);
+
+	if (e->kind == K_HERO && e->state == ST_SPECIAL) {
+		/* charging glow around the hero */
+		int r = 18 + (e->timer * 3);
+		if (r < 60) gfx_ring(fb, sx, fy - 16, r, RGB(100, 230, 255));
+	}
+}
+
+static void draw_fx(u16 *fb, int camX)
+{
+	int i;
+	for (i = 0; i < 16; i++) {
+		Fx *f = &fx[i];
+		int sx, sy, t;
+		if (!f->active) continue;
+		t = f->maxLife - f->life;
+		sx = (f->x / FP) - camX;
+		sy = (FLOOR_Y + f->z / FP) + f->y;
+		if (f->type == 0) {
+			/* hit spark: shrinking cross of pixels */
+			int r = 2 + (t * 7) / (f->maxLife > 0 ? f->maxLife : 1);
+			int len = 2 + (f->maxLife - t);
+			u16 c = (t < 2) ? COL_WHITE : f->col;
+			gfx_hline(fb, sx - len, sy, len, c);
+			gfx_hline(fb, sx + 1, sy, len, c);
+			gfx_vline(fb, sx, sy - len, len, c);
+			gfx_vline(fb, sx, sy + 1, len, c);
+			gfx_rect(fb, sx - 1, sy - 1, 3, 3, COL_WHITE);
+			(void)r;
+		} else if (f->type == 1) {
+			/* expanding shockwave ring */
+			int r = 8 + t * (SPECIAL_RADIUS - 8) / (f->maxLife > 0 ? f->maxLife : 1);
+			gfx_ring(fb, sx, FLOOR_Y + (f->z / FP) - 12, r, f->col);
+		}
+	}
+}
+
+/* ------------------------------------------------------------ HUD & text --- */
+static void draw_bar(u16 *fb, int x, int y, int w, int h, int pct, u16 fill, u16 hi, u16 empty, u16 frame)
+{
+	int fw;
+	if (pct < 0) pct = 0;
+	if (pct > 100) pct = 100;
+	gfx_rect(fb, x - 1, y - 1, w + 2, h + 2, frame);
+	gfx_rect(fb, x, y, w, h, empty);
+	fw = w * pct / 100;
+	if (fw > 0) {
+		gfx_rect(fb, x, y, fw, h, fill);
+		gfx_hline(fb, x, y, fw, hi);
+	}
+}
+
+static void draw_banner(u16 *fb)
+{
+	int w, sc = 2;
+	if (bannerTimer <= 0 && bannerTimer2 <= 0) return;
+	if (bannerTimer > 0 && bannerLine[0]) {
+		w = gfx_text_width(bannerLine, sc);
+		gfx_text_shadow(fb, (SCREEN_W - w) / 2, 56, bannerLine, RGB(255, 232, 110), RGB(60, 16, 70), sc);
+	}
+	if (bannerTimer2 > 0 && bannerSub[0]) {
+		w = gfx_text_width(bannerSub, 1);
+		gfx_text_shadow(fb, (SCREEN_W - w) / 2, 76, bannerSub, RGB(120, 240, 255), RGB(20, 10, 40), 1);
+	}
+}
+
+static void draw_play_hud(u16 *fb)
+{
+	char buf[32];
+	int pct, sp;
+	/* hero health */
+	gfx_text_shadow(fb, 8, 5, "JAX", RGB(255, 232, 110), RGB(20, 10, 36), 1);
+	pct = hero->hp * 100 / HERO_MAX_HP;
+	draw_bar(fb, 34, 6, 78, 7, pct, pct > 50 ? RGB(88, 224, 120) : (pct > 25 ? RGB(250, 208, 72) : RGB(240, 72, 72)),
+		pct > 50 ? RGB(170, 255, 190) : (pct > 25 ? RGB(255, 240, 160) : RGB(255, 150, 150)), RGB(52, 24, 60), RGB(12, 8, 24));
+	/* special meter */
+	sp = specialMeter;
+	if (sp >= 100 && ((frameCount / 5) & 1)) {
+		draw_bar(fb, 34, 17, 56, 4, 100, RGB(255, 255, 255), COL_WHITE, RGB(30, 40, 60), RGB(12, 8, 24));
+	} else {
+		draw_bar(fb, 34, 17, 56, 4, sp, RGB(72, 220, 244), RGB(170, 245, 255), RGB(30, 40, 60), RGB(12, 8, 24));
+	}
+	/* score */
+	fmt_label_num(buf, "SCORE ", score, 6);
+	{
+		int w = gfx_text_width(buf, 1);
+		gfx_text_shadow(fb, SCREEN_W - 8 - w, 5, buf, COL_WHITE, RGB(20, 10, 36), 1);
+	}
+	{
+		char *d = put_str(buf, "WAVE ");
+		d = put_num(d, waveIndex + 1, 1);
+		d = put_str(d, "/");
+		d = put_num(d, WAVE_COUNT, 1);
+		*d = 0;
+	}
+	{
+		int w = gfx_text_width(buf, 1);
+		gfx_text_shadow(fb, SCREEN_W - 8 - w, 17, buf, RGB(170, 220, 255), RGB(20, 10, 36), 1);
+	}
+	/* boss health bar */
+	{
+		Ent *boss = 0;
+		int i;
+		for (i = 0; i < MAX_ENT; i++)
+			if (ents[i].active && ents[i].kind == K_BOSS && ents[i].state != ST_DOWN) boss = &ents[i];
+		if (boss) {
+			const char *nm = "BARON VEX";
+			int w = gfx_text_width(nm, 1);
+			gfx_text_shadow(fb, (SCREEN_W - w) / 2, 30, nm, RGB(255, 96, 120), RGB(20, 10, 36), 1);
+			draw_bar(fb, 68, 41, 120, 7, boss->hp * 100 / boss->maxhp, RGB(226, 52, 96), RGB(255, 130, 160), RGB(52, 20, 44), RGB(12, 8, 24));
+		}
+	}
+	/* "GO" arrow while walking to the next wave */
+	if (goArrow > 0 && waveState == WS_WALK && ((frameCount / 8) & 1)) {
+		int ax = 222 + ((frameCount / 4) & 3);
+		gfx_text_shadow(fb, ax - 26, 96, "GO", RGB(255, 232, 110), RGB(20, 10, 36), 2);
+		gfx_tri(fb, ax + 10, 102, 7, 1, RGB(20, 10, 36));
+		gfx_tri(fb, ax + 8, 102, 6, 1, RGB(255, 232, 110));
+	}
+	draw_banner(fb);
+}
+
+/* ------------------------------------------------------------ backgrounds -- */
+static void draw_world_bg(u16 *fb, int cx)
+{
+	draw_sky(fb);
+	draw_moon_stars(fb, cx, frameCount);
+	draw_skyline(fb, cx);
+	draw_street(fb, cx);
+	draw_lamps(fb, cx);
+	draw_floor(fb, cx, frameCount);
+}
+
+/* ------------------------------------------------------------- play view --- */
+static void render_play(u16 *fb)
+{
+	int order[MAX_ENT];
+	int n = 0, i, j;
+	int shx = 0, shy = 0;
+	u16 *wfb = fb;
+
+	if (shake > 0) {
+		shx = (int)(hash32((u32)(frameCount * 13 + 5)) % 5) - 2;
+		shy = (int)(hash32((u32)(frameCount * 7 + 3)) % 3) - 1;
+		shx = shx * (shake > 6 ? 2 : 1);
+	}
+
+	/* background first (no offset when no shake) */
+	draw_sky(fb);
+	draw_moon_stars(fb, camX + shx, frameCount);
+
+	/* When the screen shakes, shift the world by drawing into fb with a
+	 * scroll offset for the layers that use camX.  The skyline and street
+	 * take camX, the floor takes camX too. */
+	draw_skyline(fb, camX + shx);
+	draw_street(fb, camX + shx);
+	draw_lamps(fb, camX + shx);
+	draw_floor(fb, camX + shx, frameCount);
+	(void)shy;
+	(void)wfb;
+
+	/* collect drawable entities, painter-sorted by depth */
+	for (i = 0; i < MAX_ENT; i++) {
+		Ent *e = &ents[i];
+		if (!e->active) continue;
+		if (e->kind != K_HERO) {
+			int sx = (e->x / FP) - camX;
+			if (sx < -40 || sx > SCREEN_W + 40) continue;
+		}
+		order[n++] = i;
+	}
+	for (i = 1; i < n; i++) {
+		int k = order[i];
+		for (j = i - 1; j >= 0 && ents[order[j]].z > ents[k].z; j--) order[j + 1] = order[j];
+		order[j + 1] = k;
+	}
+
+	/* shadows underneath everyone */
+	for (i = 0; i < n; i++) {
+		Ent *e = &ents[order[i]];
+		draw_entity_shadow(fb, e, (e->x / FP) - camX);
+	}
+	for (i = 0; i < n; i++) {
+		Ent *e = &ents[order[i]];
+		draw_entity(fb, e, (e->x / FP) - camX);
+	}
+	draw_fx(fb, camX);
+
+	/* white impact flash */
+	if (whiteFlash > 0) {
+		u16 c = whiteFlash > 1 ? RGB(200, 240, 255) : RGB(110, 150, 190);
+		for (i = 0; i < 64; i += 2) gfx_frame(fb, i / 2, i / 2, SCREEN_W - i, SCREEN_H - i, c);
+	}
+
+	draw_play_hud(fb);
+
+	if (gameState == GS_PAUSE) {
+		gfx_rect(fb, 48, 62, 160, 62, RGB(14, 10, 32));
+		gfx_frame(fb, 48, 62, 160, 62, RGB(120, 240, 255));
+		gfx_frame(fb, 51, 65, 154, 56, RGB(40, 80, 120));
+		gfx_text_center(fb, 76, "PAUSED", RGB(255, 232, 110), 3);
+		{
+			const char *s = "PRESS START TO RESUME";
+			gfx_text_center(fb, 104, s, RGB(180, 230, 255), 1);
+		}
+	}
+}
+
