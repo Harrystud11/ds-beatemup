@@ -14,6 +14,7 @@
 #include "gfx.h"
 #include "sprites.h"
 #include "sfx.h"
+#include "music.h"
 
 #define FB_BYTES (SCREEN_W * SCREEN_H * 2)
 
@@ -151,6 +152,39 @@ static int iabs(int v) { return v < 0 ? -v : v; }
 static void play_sfx(const s8 *data, int len, int vol)
 {
 	soundPlaySample(data, SoundFormat_8Bit, len, 11025, vol, 64, false, 0);
+}
+
+/* Music runs on its own sound channel (0) as a looping sample. The sound
+ * effects ask libnds for a free channel, so they never stop the music. */
+#define MUS_CH   0
+#define MUS_VOL  74
+enum { MUS_TITLE = 0, MUS_STAGE, MUS_BOSS };
+
+static int musicTrack = -1;   /* track now playing, -1 = silence */
+
+static void music_stop(void)
+{
+	soundStop(1u << MUS_CH);
+	musicTrack = -1;
+}
+
+static void music_play(int track)
+{
+	static const s8 *const data[3] = { mus_title, mus_stage, mus_boss };
+	static const unsigned lens[3] = { sizeof(mus_title), sizeof(mus_stage), sizeof(mus_boss) };
+	if (track == musicTrack) return;
+	music_stop();
+	if (track < 0) return;
+	soundPreparePcm(MUS_CH | SOUND_START, MUS_VOL << 4, 64, soundTimerFromHz(11025),
+	                SoundMode_Repeat, SoundFmt_Pcm8, data[track], 0, (unsigned)lens[track] >> 2);
+	musicTrack = track;
+}
+
+/* Pause keeps the loop running but silent, so it resumes in place. */
+static void music_mute(int mute)
+{
+	if (musicTrack < 0) return;
+	soundChSetVolume(MUS_CH, (unsigned)((mute ? 0 : MUS_VOL) << 4));
 }
 
 /* Tiny fixed-width number formatting (iprintf in libnds ignores width flags). */
@@ -372,6 +406,7 @@ static void start_game(void)
 	loseAnim = 0;
 	bannerTimer = 0;
 	set_banner("NEON ALLEY", "STAGE 1", 90);
+	music_play(MUS_STAGE);
 	gameState = GS_PLAY;
 }
 
@@ -769,6 +804,7 @@ static void update_waves(void)
 			if (alive <= need && groupTimer > 34) {
 				if (pendingBoss) {
 					set_banner("BARON VEX", "BOSS OF THE CHROME SYNDICATE", 110);
+					music_play(MUS_BOSS);
 					play_sfx(sfx_boss, sfx_boss_len, 120);
 				}
 				spawn_group(groupIndex);
@@ -783,6 +819,7 @@ static void update_waves(void)
 				if (winBonus < 0) winBonus = 0;
 				score += winBonus + 500;
 				resultDelay = 0;
+				music_stop();
 				play_sfx(sfx_win, sfx_win_len, 120);
 				set_banner("", "", 0);
 			} else {
@@ -1425,7 +1462,7 @@ static void render_title(u16 *fb)
 	/* fighters: hero vs a grunt and Baron Vex */
 	gfx_ellipse(fb, 48, 158, 26, 6, RGB(16, 10, 34));
 	gfx_ellipse(fb, 128, 160, 26, 6, RGB(16, 10, 34));
-	gfx_ellipse(fb, 208, 158, 26, 6, RGB(16, 10, 34));
+	gfx_ellipse(fb, 208, 158, 26, 6, RGB(16, 10, 40));
 	{
 		int bob = ((frameCount / 14) & 1);
 		gfx_sprite_scaled(fb, 16, 96 + bob, &spr_hero_idle, pal_hero, 0, 2, 0);
@@ -1631,6 +1668,7 @@ int main(void)
 
 		switch (gameState) {
 		case GS_TITLE:
+			music_play(MUS_TITLE);
 			render_title(fbMain);
 			draw_sub_title(fbSub);
 			if ((down & (KEY_START | KEY_A)) || (held & KEY_TOUCH)) {
@@ -1642,6 +1680,7 @@ int main(void)
 		case GS_PLAY:
 			if (down & KEY_START) {
 				gameState = GS_PAUSE;
+				music_mute(1);
 				break;
 			}
 			update_hero(hero, held, down);
@@ -1652,6 +1691,7 @@ int main(void)
 			if (loseAnim) {
 				loseAnim++;
 				if (loseAnim == 1) {
+					music_stop();
 					play_sfx(sfx_ko, sfx_ko_len, 100);
 				}
 				if (loseAnim > 70) {
@@ -1667,6 +1707,7 @@ int main(void)
 		case GS_PAUSE:
 			if (down & KEY_START) {
 				gameState = GS_PLAY;
+				music_mute(0);
 			}
 			render_play(fbMain);
 			draw_sub_play(fbSub);
@@ -1695,3 +1736,4 @@ int main(void)
 	}
 	return 0;
 }
+
