@@ -84,12 +84,13 @@ static const AtkDef hero_atk[4] = {
 #define SPECIAL_DMG 30
 
 /* enemy stats: hp, walk x, walk z, reach, damage, hit frame, duration, cooldown, score, weight, stun */
+/* walk x and walk z are 1.5 times the base values (in 1/16 pixel per frame). */
 typedef struct { int hp, sx, sz, reach, dmg, hit, dur, cd, score, weight, stun; } EnemyDef;
 static const EnemyDef enemy_def[4] = {
 	{ 100, 36, 22, 0, 0, 0, 0, 0, 0, 1, 0 },          /* hero placeholder */
-	{ 22, 15, 12, 32, 8, 8, 22, 55, 100, 1, 14 },     /* grunt   */
-	{ 60, 10, 8, 36, 14, 10, 30, 70, 250, 2, 8 },     /* bruiser */
-	{ 150, 13, 9, 40, 20, 10, 34, 46, 1000, 3, 5 },   /* boss    */
+	{ 22, 23, 18, 32, 8, 8, 22, 55, 100, 1, 14 },     /* grunt   */
+	{ 60, 15, 12, 36, 14, 10, 30, 70, 250, 2, 8 },     /* bruiser */
+	{ 150, 20, 14, 40, 20, 10, 34, 46, 1000, 3, 5 },   /* boss    */
 };
 
 /* ---------------------------------------------------------------- state --- */
@@ -538,14 +539,14 @@ static void update_hero(Ent *p, u32 held, u32 down)
 	switch (p->state) {
 	case ST_IDLE:
 	case ST_WALK:
-		/* movement */
+		/* movement (2 times the base speed) */
 		if (held & (KEY_LEFT | KEY_LEFT)) {
-			p->x -= 36; p->facing = -1; moving = 1;
+			p->x -= 72; p->facing = -1; moving = 1;
 		} else if (held & (KEY_RIGHT | KEY_RIGHT)) {
-			p->x += 36; p->facing = 1; moving = 1;
+			p->x += 72; p->facing = 1; moving = 1;
 		}
-		if (held & (KEY_UP | KEY_UP)) { p->z -= 22; moving = 1; }
-		else if (held & (KEY_DOWN | KEY_DOWN)) { p->z += 22; moving = 1; }
+		if (held & (KEY_UP | KEY_UP)) { p->z -= 44; moving = 1; }
+		else if (held & (KEY_DOWN | KEY_DOWN)) { p->z += 44; moving = 1; }
 
 		/* attack */
 		if (down & (KEY_A | KEY_A)) {
@@ -592,10 +593,10 @@ static void update_hero(Ent *p, u32 held, u32 down)
 
 	case ST_JUMP:
 		p->timer++;
-		if (held & (KEY_LEFT | KEY_LEFT)) { p->x -= 20; p->facing = -1; }
-		else if (held & (KEY_RIGHT | KEY_RIGHT)) { p->x += 20; p->facing = 1; }
-		if (held & (KEY_UP | KEY_UP)) p->z -= 12;
-		else if (held & (KEY_DOWN | KEY_DOWN)) p->z += 12;
+		if (held & (KEY_LEFT | KEY_LEFT)) { p->x -= 40; p->facing = -1; }
+		else if (held & (KEY_RIGHT | KEY_RIGHT)) { p->x += 40; p->facing = 1; }
+		if (held & (KEY_UP | KEY_UP)) p->z -= 24;
+		else if (held & (KEY_DOWN | KEY_DOWN)) p->z += 24;
 		if ((down & (KEY_A | KEY_A)) && p->timer >= 3) {
 			p->state = ST_ATTACK;
 			p->atk = 3;
