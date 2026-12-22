@@ -66,16 +66,16 @@ make
 This produces `beatemup.nds`. The build regenerates `source/sfx_data.c` from `tools/gen_sfx.py`
 with `python3` if that file is missing (it is not stored in the repository because it is large).
 The GitHub Actions workflow in `.github/workflows/build.yml` does the same build in the
-`devkitpro/devkitarm` container and uploads `beatemup.nds` as an artifact on every push and
-pull request.
+`devkitpro/devkitarm` container, uploads `beatemup.nds` as an artifact and attaches it to the
+latest release on every push to `main`.
 
 Source layout:
 
 - `source/main.c` - game logic, waves, combat, HUD and all screens
 - `source/gfx.c`, `source/font.c` - software drawing primitives and the 5x7 pixel font
 - `source/sprites.c`, `source/sprites_enemies.c` - pixel-art sprites (32x32 ASCII art + palettes)
-- `source/sfx_data.c` - 8-bit PCM sound effects (generated)
-- `tools/` - Python generators for the font and sound, a sprite checker, and a host sprite preview
+- `source/sfx_data.c` - 8-bit PCM sound effects (generated at build time)
+- `tools/gen_sfx.py` - generates the sound effect data (`source/sfx_data.c` and `source/sfx.h`)
 
 ## Credits
 
