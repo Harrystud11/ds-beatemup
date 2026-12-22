@@ -1,0 +1,33 @@
+name: Assemble main.c
+
+# Temporary helper: joins source/main.c.part1..part3 into source/main.c and pushes it.
+on:
+  push:
+    paths:
+      - 'source/main.c.part*'
+
+permissions:
+  contents: write
+
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Join the parts into source/main.c
+        run: |
+          if [ ! -f source/main.c.part3 ]; then
+            echo "parts not all here yet"
+            exit 0
+          fi
+          cat source/main.c.part1 source/main.c.part2 source/main.c.part3 > source/main.c
+      - name: Commit the assembled file
+        run: |
+          if [ ! -f source/main.c.part3 ]; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add source/main.c
+          git diff --cached --quiet || git commit -m "Assemble source/main.c with music support"
+          git push
